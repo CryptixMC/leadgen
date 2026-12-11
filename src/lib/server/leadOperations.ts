@@ -14,6 +14,7 @@ import { runEnrichment } from './enrichment';
 import { Semaphore } from './scraper';
 import { generateEmail as callGemini } from './gemini';
 import { sendEmail } from './email';
+import { complianceFooter } from './unsubscribe';
 import { fillTemplate } from '$lib/emailTemplates';
 import { GOOGLE_PLACES_API_KEY } from '$env/static/private';
 import type { Lead } from '$lib/api';
@@ -340,15 +341,25 @@ export async function sendLeadEmailAndLog(
 	const { data: lead, error: dbErr } = await db.from('leads').select('*').eq('id', id).single();
 	if (dbErr || !lead) throw new LeadOpError('Lead not found', 404);
 	if (!lead.email) throw new LeadOpError('Lead has no email address', 400);
+	if (lead.unsubscribed_at || lead.hidden) {
+		throw new LeadOpError('This lead is hidden or has unsubscribed — not sending', 400);
+	}
 
 	if (!opts.subject?.trim()) throw new LeadOpError('subject is required', 400);
 	if (!opts.emailBody?.trim()) throw new LeadOpError('emailBody is required', 400);
+
+	let footer: string;
+	try {
+		footer = complianceFooter(id);
+	} catch (e) {
+		throw new LeadOpError(e instanceof Error ? e.message : 'Missing sender details', 400);
+	}
 
 	try {
 		await sendEmail({
 			to: lead.email as string,
 			subject: opts.subject,
-			body: opts.emailBody
+			body: `${opts.emailBody.trimEnd()}\n${footer}`
 		});
 	} catch (e) {
 		throw new LeadOpError(e instanceof Error ? e.message : 'SMTP send failed', 502);
@@ -376,5 +387,8 @@ export async function sendLeadEmailAndLog(
 		.single();
 
 	if (updateErr || !updated) throw new LeadOpError('Email sent but failed to update lead record', 500);
+
+	// Contact history drives the Today screen's follow-up queue.
+	await db.from('contact_events').insert({ lead_id: id, type: 'email', notes: opts.subject });
 	return updated as Lead;
 }

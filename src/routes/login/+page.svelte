@@ -13,7 +13,7 @@
 
 	function handleDemo() {
 		enterDemo();
-		goto('/?view=kanban');
+		goto('/today');
 	}
 </script>
 
