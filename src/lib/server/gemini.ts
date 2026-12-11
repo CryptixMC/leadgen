@@ -1,5 +1,10 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { GEMINI_API_KEY } from '$env/static/private';
+import { env } from '$env/dynamic/private';
+
+// gemini-2.0-flash was retired (Google deprecations page: shutdown Jun 1 2026).
+// Override with GEMINI_MODEL when Google retires this one too.
+const DEFAULT_GEMINI_MODEL = 'gemini-3.6-flash';
 import type { Lead } from '$lib/api';
 
 export interface GenerateEmailInput {
@@ -63,6 +68,7 @@ ${extraContext || 'None provided.'}
 - Mention specific issues you noticed (e.g. exact PageSpeed score, mobile issues, no website, few reviews).
 - Keep the tone conversational and professional — not pushy or salesy.
 - Keep the body concise: 3–5 short paragraphs maximum.
+- Do NOT add a sign-off address, unsubscribe line or legal footer — one is appended automatically.
 - Do NOT invent contact details or make claims not supported by the lead data.
 - Return ONLY valid JSON in this exact format, no markdown fences, no extra text:
 {"subject":"...","body":"..."}`;
@@ -83,7 +89,7 @@ export async function generateEmail(input: GenerateEmailInput): Promise<Generate
 	if (!GEMINI_API_KEY) throw new Error('GEMINI_API_KEY is not configured');
 
 	const model = new GoogleGenerativeAI(GEMINI_API_KEY).getGenerativeModel({
-		model: 'gemini-2.0-flash',
+		model: env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
 		generationConfig: {
 			temperature: 0.7,
 			maxOutputTokens: 1024,

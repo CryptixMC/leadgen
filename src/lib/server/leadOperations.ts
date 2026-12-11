@@ -1,10 +1,20 @@
 import { db } from './db';
 import { calculateScore } from './scoring';
-import { normalizeWebsiteUrl } from './utils';
+import { normalizeWebsiteUrl, normalizeSocialUrl } from './utils';
+
+const SOCIAL_URL_FIELDS: Record<string, string> = {
+	facebook_url: 'facebook',
+	instagram_url: 'instagram',
+	twitter_url: 'twitter',
+	linkedin_url: 'linkedin',
+	tiktok_url: 'tiktok',
+	youtube_url: 'youtube'
+};
 import { runEnrichment } from './enrichment';
 import { Semaphore } from './scraper';
 import { generateEmail as callGemini } from './gemini';
 import { sendEmail } from './email';
+import { complianceFooter } from './unsubscribe';
 import { fillTemplate } from '$lib/emailTemplates';
 import { GOOGLE_PLACES_API_KEY } from '$env/static/private';
 import type { Lead } from '$lib/api';
@@ -94,7 +104,10 @@ export async function updateLead(id: string, payload: Record<string, unknown>): 
 	}
 	if (payload.address !== undefined) updateData.address = payload.address || null;
 	if (payload.phone !== undefined) updateData.phone = payload.phone || null;
-	if (payload.email !== undefined) updateData.email = payload.email || null;
+	if (payload.email !== undefined) {
+		updateData.email = payload.email || null;
+		updateData.email_unverified = false;
+	}
 	if (payload.website_url !== undefined) {
 		let websiteUrl: string | null;
 		try {
@@ -105,6 +118,18 @@ export async function updateLead(id: string, payload: Record<string, unknown>): 
 		updateData.website_url = websiteUrl;
 		updateData.has_website = Boolean(websiteUrl);
 		updateData.has_https = websiteUrl != null && websiteUrl.startsWith('https://');
+	}
+	if (payload.owner_name !== undefined) {
+		const ownerName = String(payload.owner_name).trim();
+		updateData.owner_name = ownerName || null;
+	}
+	for (const [field, platform] of Object.entries(SOCIAL_URL_FIELDS)) {
+		if (payload[field] === undefined) continue;
+		try {
+			updateData[field] = normalizeSocialUrl(payload[field] as string | null | undefined, platform);
+		} catch (e) {
+			throw new LeadOpError(e instanceof Error ? e.message : `Invalid ${platform} URL`, 400);
+		}
 	}
 	if (!Object.keys(updateData).length) throw new LeadOpError('No updatable fields provided', 400);
 	updateData.last_updated = new Date().toISOString();
@@ -316,15 +341,25 @@ export async function sendLeadEmailAndLog(
 	const { data: lead, error: dbErr } = await db.from('leads').select('*').eq('id', id).single();
 	if (dbErr || !lead) throw new LeadOpError('Lead not found', 404);
 	if (!lead.email) throw new LeadOpError('Lead has no email address', 400);
+	if (lead.unsubscribed_at || lead.hidden) {
+		throw new LeadOpError('This lead is hidden or has unsubscribed — not sending', 400);
+	}
 
 	if (!opts.subject?.trim()) throw new LeadOpError('subject is required', 400);
 	if (!opts.emailBody?.trim()) throw new LeadOpError('emailBody is required', 400);
+
+	let footer: string;
+	try {
+		footer = complianceFooter(id);
+	} catch (e) {
+		throw new LeadOpError(e instanceof Error ? e.message : 'Missing sender details', 400);
+	}
 
 	try {
 		await sendEmail({
 			to: lead.email as string,
 			subject: opts.subject,
-			body: opts.emailBody
+			body: `${opts.emailBody.trimEnd()}\n${footer}`
 		});
 	} catch (e) {
 		throw new LeadOpError(e instanceof Error ? e.message : 'SMTP send failed', 502);
@@ -352,5 +387,8 @@ export async function sendLeadEmailAndLog(
 		.single();
 
 	if (updateErr || !updated) throw new LeadOpError('Email sent but failed to update lead record', 500);
+
+	// Contact history drives the Today screen's follow-up queue.
+	await db.from('contact_events').insert({ lead_id: id, type: 'email', notes: opts.subject });
 	return updated as Lead;
 }

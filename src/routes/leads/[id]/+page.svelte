@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import { enhance } from '$app/forms';
 	import type { PageData } from './$types';
-	import { updateLead, deleteLead, enrichLead, generateEmail, sendLeadEmail, type Lead } from '$lib/api';
+	import { updateLead, deleteLead, enrichLead, findContact, findContactForce, generateEmail, sendLeadEmail, type Lead } from '$lib/api';
 	import { EMAIL_TEMPLATES, fillTemplate, type EmailTemplate } from '$lib/emailTemplates';
 	import { goto } from '$app/navigation';
 
@@ -56,7 +56,14 @@
 		address: '',
 		phone: '',
 		email: '',
-		website_url: ''
+		website_url: '',
+		owner_name: '',
+		facebook_url: '',
+		instagram_url: '',
+		twitter_url: '',
+		linkedin_url: '',
+		tiktok_url: '',
+		youtube_url: ''
 	});
 	let editSaving = $state(false);
 	let editError = $state('');
@@ -67,7 +74,14 @@
 			address: lead.address ?? '',
 			phone: lead.phone ?? '',
 			email: lead.email ?? '',
-			website_url: lead.website_url ?? ''
+			website_url: lead.website_url ?? '',
+			owner_name: lead.owner_name ?? '',
+			facebook_url: lead.facebook_url ?? '',
+			instagram_url: lead.instagram_url ?? '',
+			twitter_url: lead.twitter_url ?? '',
+			linkedin_url: lead.linkedin_url ?? '',
+			tiktok_url: lead.tiktok_url ?? '',
+			youtube_url: lead.youtube_url ?? ''
 		};
 		editError = '';
 		editModalOpen = true;
@@ -83,7 +97,14 @@
 				address: editForm.address.trim(),
 				phone: editForm.phone.trim(),
 				email: editForm.email.trim(),
-				website_url: editForm.website_url.trim()
+				website_url: editForm.website_url.trim(),
+				owner_name: editForm.owner_name.trim(),
+				facebook_url: editForm.facebook_url.trim(),
+				instagram_url: editForm.instagram_url.trim(),
+				twitter_url: editForm.twitter_url.trim(),
+				linkedin_url: editForm.linkedin_url.trim(),
+				tiktok_url: editForm.tiktok_url.trim(),
+				youtube_url: editForm.youtube_url.trim()
 			});
 			notes = lead.notes ?? '';
 			editModalOpen = false;
@@ -101,6 +122,9 @@
 	}
 
 	let deepEnriching = $state(false);
+	let findingContact = $state(false);
+	let candidateEmail = $state<string | null>(null);
+	let candidateUnverified = $state(false);
 
 	async function handleEnrich() {
 		enriching = true;
@@ -128,6 +152,59 @@
 			deepEnriching = false;
 		}
 		setTimeout(() => (enrichMsg = ''), 3000);
+	}
+
+	async function handleFindContact() {
+		findingContact = true;
+		enrichMsg = '';
+		candidateEmail = null;
+		try {
+			const hadEmail = Boolean(lead.email);
+			const hadPhone = Boolean(lead.phone);
+			if (hadEmail && hadPhone) {
+				// Already has both — this is a forced re-check (the user suspects the
+				// current email is wrong). Never auto-overwrite: surface a candidate
+				// for review instead of saving it.
+				const result = await findContactForce(lead.id);
+				lead = result.lead;
+				if (result.candidateEmail) {
+					candidateEmail = result.candidateEmail;
+					candidateUnverified = result.candidateUnverified;
+					enrichMsg = '';
+				} else {
+					enrichMsg = 'No different contact info found.';
+				}
+			} else {
+				lead = await findContact(lead.id);
+				const foundNew = (lead.email && !hadEmail) || (lead.phone && !hadPhone);
+				enrichMsg = foundNew
+					? lead.email_unverified
+						? 'Contact found (email unverified — please double-check)!'
+						: 'Contact found!'
+					: 'No new contact info found.';
+			}
+		} catch {
+			enrichMsg = 'Contact search failed.';
+		} finally {
+			findingContact = false;
+		}
+		if (!candidateEmail) setTimeout(() => (enrichMsg = ''), 3000);
+	}
+
+	async function applyCandidateEmail() {
+		if (!candidateEmail) return;
+		try {
+			lead = await updateLead(lead.id, { email: candidateEmail });
+			enrichMsg = 'Email updated!';
+		} catch {
+			enrichMsg = 'Failed to update email.';
+		}
+		candidateEmail = null;
+		setTimeout(() => (enrichMsg = ''), 3000);
+	}
+
+	function dismissCandidateEmail() {
+		candidateEmail = null;
 	}
 
 	async function handleDelete() {
@@ -267,11 +344,21 @@
 		<button class="back-btn" onclick={() => goto('/')}>← Back</button>
 		<div class="back-actions">
 			{#if enrichMsg}<span class="save-msg">{enrichMsg}</span>{/if}
-			<button class="enrich-btn" onclick={handleEnrich} disabled={enriching || deepEnriching} title="Quick scan: Yelp, website, email, social links (~10s)">
+			<button class="enrich-btn" onclick={handleEnrich} disabled={enriching || deepEnriching || findingContact} title="Quick scan: Yelp, website, email, social links (~10s)">
 				{enriching ? 'Scanning…' : 'Quick Scan'}
 			</button>
-			<button class="enrich-btn deep-btn" onclick={handleDeepEnrich} disabled={enriching || deepEnriching} title="Deep scan: everything + PageSpeed score + screenshot (~60s)">
+			<button class="enrich-btn deep-btn" onclick={handleDeepEnrich} disabled={enriching || deepEnriching || findingContact} title="Deep scan: everything + PageSpeed score + screenshot (~60s)">
 				{deepEnriching ? 'Deep scanning…' : 'Deep Scan'}
+			</button>
+			<button
+				class="enrich-btn deep-btn"
+				onclick={handleFindContact}
+				disabled={enriching || deepEnriching || findingContact}
+				title={lead.email && lead.phone
+					? 'Re-check: searches again in case the current email is wrong. Never overwrites automatically — shows what it finds for you to review (~25s)'
+					: 'Exhaustive search: subpage crawl, structured data, de-obfuscation, social discovery, and a directory/search lookup for a missing email or phone (~25s)'}
+			>
+				{findingContact ? 'Searching…' : lead.email && lead.phone ? 'Re-check Contact' : 'Find Contact'}
 			</button>
 			{#if lead.email}
 				<button class="email-btn" onclick={openEmailModal}>Send Email</button>
@@ -288,10 +375,27 @@
 		</div>
 	</div>
 
+	{#if candidateEmail}
+		<div class="candidate-box">
+			<span>
+				Found a different email: <strong>{candidateEmail}</strong>
+				{#if candidateUnverified}<span class="inferred-warn">⚠️ Found via directory/search lookup — please verify</span>{/if}
+				— currently saved: <strong>{lead.email}</strong>
+			</span>
+			<div class="candidate-actions">
+				<button class="email-btn" onclick={applyCandidateEmail}>Use this instead</button>
+				<button class="back-btn" onclick={dismissCandidateEmail}>Keep current</button>
+			</div>
+		</div>
+	{/if}
+
 	<div class="lead-header">
 		<div>
 			<h1>{lead.business_name}</h1>
 			<p class="address">{lead.address}</p>
+			{#if lead.possible_bad_fit}
+				<span class="inferred-warn">{lead.bad_fit_reason ?? 'Possible large corp/multi-location business — may not be a good fit'}</span>
+			{/if}
 		</div>
 		<div class="score-pill" style="color: {scoreColor(lead.lead_score)}">
 			{lead.lead_score ?? '—'}
@@ -319,7 +423,12 @@
 				<dd>{fmt(lead.phone)}</dd>
 				{#if lead.email}
 					<dt>Email</dt>
-					<dd><a href={`mailto:${lead.email}`} class="contact-link">{lead.email}</a></dd>
+					<dd>
+						<a href={`mailto:${lead.email}`} class="contact-link">{lead.email}</a>
+						{#if lead.email_unverified || lead.contact_flagged}
+							<span class="inferred-warn">{lead.contact_flag_reason ?? '⚠️ Found via directory/search lookup — please verify'}</span>
+						{/if}
+					</dd>
 				{/if}
 				<dt>Website</dt>
 				<dd>
@@ -629,6 +738,41 @@
 					<div class="form-row">
 						<label for="edit-website">Website URL</label>
 						<input id="edit-website" type="text" bind:value={editForm.website_url} placeholder="https://example.com" />
+					</div>
+
+					<div class="form-row">
+						<label for="edit-owner-name">Owner / Contact Name</label>
+						<input id="edit-owner-name" type="text" bind:value={editForm.owner_name} placeholder="Jane Doe" />
+					</div>
+
+					<div class="form-row">
+						<label for="edit-facebook">Facebook URL</label>
+						<input id="edit-facebook" type="text" bind:value={editForm.facebook_url} placeholder="https://facebook.com/yourbusiness" />
+					</div>
+
+					<div class="form-row">
+						<label for="edit-instagram">Instagram URL</label>
+						<input id="edit-instagram" type="text" bind:value={editForm.instagram_url} placeholder="https://instagram.com/yourbusiness" />
+					</div>
+
+					<div class="form-row">
+						<label for="edit-twitter">Twitter/X URL</label>
+						<input id="edit-twitter" type="text" bind:value={editForm.twitter_url} placeholder="https://x.com/yourbusiness" />
+					</div>
+
+					<div class="form-row">
+						<label for="edit-linkedin">LinkedIn URL</label>
+						<input id="edit-linkedin" type="text" bind:value={editForm.linkedin_url} placeholder="https://linkedin.com/company/yourbusiness" />
+					</div>
+
+					<div class="form-row">
+						<label for="edit-tiktok">TikTok URL</label>
+						<input id="edit-tiktok" type="text" bind:value={editForm.tiktok_url} placeholder="https://tiktok.com/@yourbusiness" />
+					</div>
+
+					<div class="form-row">
+						<label for="edit-youtube">YouTube URL</label>
+						<input id="edit-youtube" type="text" bind:value={editForm.youtube_url} placeholder="https://youtube.com/@yourbusiness" />
 					</div>
 				</div>
 
@@ -1057,6 +1201,25 @@
 		border: 1px solid rgba(251, 191, 36, 0.25);
 		border-radius: var(--radius-sm);
 		padding: 0.2rem 0.5rem;
+	}
+
+	.candidate-box {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		gap: 1rem;
+		margin-bottom: 1rem;
+		padding: 0.75rem 1rem;
+		font-size: 0.85rem;
+		background: rgba(251, 191, 36, 0.08);
+		border: 1px solid rgba(251, 191, 36, 0.25);
+		border-radius: var(--radius-sm);
+	}
+
+	.candidate-actions {
+		display: flex;
+		gap: 0.5rem;
+		flex-shrink: 0;
 	}
 
 	.linkedin-link {

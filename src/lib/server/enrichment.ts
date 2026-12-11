@@ -14,7 +14,32 @@ const YELP_SEARCH_URL = 'https://api.yelp.com/v3/businesses/search';
 const DDG_SEARCH_URL = 'https://html.duckduckgo.com/html/';
 
 const EMAIL_RE = /[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g;
+// Adjacent independently-optional \s*/[\[(]? groups here used to cause catastrophic
+// backtracking on ordinary long pages with no actual obfuscated email present (confirmed:
+// 1.7s+ for a single .exec() on a 67KB real page, and it froze the whole dev server's event
+// loop during a bulk run). Each "at"/"dot" marker is now a flat alternation of fully-formed
+// variants instead, which removes the ambiguous empty-match partitioning that caused it.
+const AT_MARKER = '(?:\\s+at\\s+|\\s*\\[at\\]\\s*|\\s*\\(at\\)\\s*)';
+const DOT_MARKER = '(?:\\s+dot\\s+|\\s*\\[dot\\]\\s*|\\s*\\(dot\\)\\s*)';
+const EMAIL_OBFUSCATED_RE = new RegExp(
+	`([a-zA-Z0-9._%+-]+)${AT_MARKER}([a-zA-Z0-9.-]+)${DOT_MARKER}([a-zA-Z]{2,})\\b`,
+	'gi'
+);
 const EMAIL_EXCLUDE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.pdf']);
+
+// Platform telemetry pixels and unedited template boilerplate that look like real emails
+// but aren't — e.g. Wix embeds a Sentry error-tracking address (random-hex local part,
+// always @sentry-next.wixpress.com) in every site's client bundle, and cheap templates
+// sometimes ship with a literal "user@domain.com" placeholder the business never replaced.
+// Confirmed on real data: these two exact patterns showed up identically across 17
+// completely unrelated leads, which is what surfaced this as a bug rather than real data.
+const PLACEHOLDER_EMAIL_DOMAINS = new Set(['wixpress.com', 'domain.com', 'example.com', 'yourdomain.com', 'email.com']);
+
+function isPlaceholderEmail(email: string): boolean {
+	const domain = email.toLowerCase().split('@')[1] ?? '';
+	return [...PLACEHOLDER_EMAIL_DOMAINS].some((d) => domain === d || domain.endsWith('.' + d));
+}
+const PHONE_RE = /\(?\d{3}\)?[\s\-\.]?\d{3}[\s\-\.]\d{4}/g;
 const COPYRIGHT_RE = /(?:©|&copy;|Copyright\s*(?:©|&copy;)?\s*)(\d{4})/gi;
 const CURRENT_YEAR = new Date().getFullYear();
 
@@ -32,6 +57,25 @@ const DIRECTORY_DOMAINS = new Set([
 	'thumbtack.com',
 	...SOCIAL_MEDIA_DOMAINS,
 	...AGGREGATOR_DOMAINS
+]);
+
+// Data-broker/people-search sites that only ever surface a *guessed* email format
+// (e.g. "first.last@company.com") rather than a real observed address — worth skipping
+// entirely for contact lookups, unlike genuine directories (Yellow Pages, BBB) which
+// sometimes carry a business's real published email and are deliberately not excluded.
+const DATA_BROKER_DOMAINS = new Set([
+	'zoominfo.com',
+	'rocketreach.co',
+	'lusha.com',
+	'apollo.io',
+	'prospeo.io',
+	'wiza.co',
+	'seamless.ai',
+	'kaspr.io',
+	'cognism.com',
+	'uplead.com',
+	'leadiq.com',
+	'clearbit.com'
 ]);
 
 const BOT_UA = 'Mozilla/5.0 (compatible; LeadGenBot/1.0)';
@@ -114,7 +158,7 @@ export async function fetchPagespeed(url: string): Promise<Record<string, unknow
 	}
 }
 
-function diceCoefficient(a: string, b: string): number {
+export function diceCoefficient(a: string, b: string): number {
 	if (a.length < 2 || b.length < 2) return 0;
 	const bigrams = (s: string): Map<string, number> => {
 		const map = new Map<string, number>();
@@ -227,6 +271,134 @@ export async function discoverWebsite(
 	return { websiteUrl: null, discoveredSocial };
 }
 
+// Recursively walk a JSON-LD object graph (schema.org LocalBusiness/Organization/ContactPoint
+// commonly nest email/telephone a level or two deep) looking for contact fields.
+function walkJsonLdContact(node: unknown, found: { email: string | null; phone: string | null }): void {
+	if (!node || typeof node !== 'object') return;
+	if (Array.isArray(node)) {
+		for (const item of node) walkJsonLdContact(item, found);
+		return;
+	}
+	const obj = node as Record<string, unknown>;
+	if (!found.email && typeof obj.email === 'string') {
+		const candidate = obj.email.replace(/^mailto:/i, '').trim();
+		EMAIL_RE.lastIndex = 0;
+		if (EMAIL_RE.test(candidate) && !isPlaceholderEmail(candidate)) found.email = candidate;
+	}
+	if (!found.phone && typeof obj.telephone === 'string' && obj.telephone.replace(/\D/g, '').length >= 10) {
+		found.phone = obj.telephone.trim();
+	}
+	for (const value of Object.values(obj)) {
+		if (value && typeof value === 'object') walkJsonLdContact(value, found);
+	}
+}
+
+function extractJsonLdContact($: ReturnType<typeof cheerioLoad>): { email: string | null; phone: string | null } {
+	const found = { email: null as string | null, phone: null as string | null };
+	$('script[type="application/ld+json"]').each((_, el) => {
+		if (found.email && found.phone) return;
+		try {
+			const parsed = JSON.parse($(el).contents().text());
+			walkJsonLdContact(parsed, found);
+		} catch {
+			// malformed JSON-LD — ignore
+		}
+	});
+	return found;
+}
+
+// Reverses Cloudflare's "Email Address Obfuscation" feature (on by default on many
+// shared-hosting/security-plugin WordPress sites): the real address never appears in the
+// raw HTML at all, replaced by a "[email protected]" placeholder plus this encoded span,
+// decoded client-side by Cloudflare's own JS using this same XOR-with-first-byte algorithm.
+function decodeCfEmail(encoded: string): string | null {
+	try {
+		const key = parseInt(encoded.substring(0, 2), 16);
+		let email = '';
+		for (let i = 2; i < encoded.length; i += 2) {
+			email += String.fromCharCode(parseInt(encoded.substring(i, i + 2), 16) ^ key);
+		}
+		return email;
+	} catch {
+		return null;
+	}
+}
+
+function extractContactInfo($: ReturnType<typeof cheerioLoad>): { email: string | null; phone: string | null } {
+	let email: string | null = null;
+	let phone: string | null = null;
+
+	$('a[href]').each((_, el) => {
+		const href = $(el).attr('href') ?? '';
+		if (!email && href.startsWith('mailto:')) {
+			const candidate = href.slice(7).split('?')[0].trim();
+			EMAIL_RE.lastIndex = 0;
+			if (EMAIL_RE.test(candidate) && !isPlaceholderEmail(candidate)) email = candidate;
+		}
+		if (!phone && href.startsWith('tel:')) {
+			const candidate = href.slice(4).trim();
+			if (candidate.replace(/\D/g, '').length >= 10) phone = candidate;
+		}
+	});
+
+	if (!email) {
+		// Check every obfuscated span, not just the first — a footer theme/plugin credit
+		// link can also be Cloudflare-obfuscated and appear before the real contact email
+		// in DOM order, so take the first one that actually decodes to a valid address.
+		$('[data-cfemail]').each((_, el) => {
+			if (email) return;
+			const encoded = $(el).attr('data-cfemail');
+			if (!encoded) return;
+			const decoded = decodeCfEmail(encoded);
+			if (!decoded) return;
+			EMAIL_RE.lastIndex = 0;
+			if (EMAIL_RE.test(decoded) && !isPlaceholderEmail(decoded)) email = decoded;
+		});
+	}
+
+	if (!email || !phone) {
+		const jsonLd = extractJsonLdContact($);
+		if (!email && jsonLd.email) email = jsonLd.email;
+		if (!phone && jsonLd.phone) phone = jsonLd.phone;
+	}
+
+	// Strip non-JSON-LD <script>/<style> content before scanning visible text — cheerio's
+	// $.text() otherwise includes raw JS source (tracking/analytics config, e.g. Wix embeds
+	// a Sentry error-reporting address in every site's client bundle), which can contain
+	// email-shaped strings that were never a business's real contact info. JSON-LD extraction
+	// above already ran, so it's safe to drop script content now.
+	$('script:not([type="application/ld+json"]), style').remove();
+	const text = $.text();
+	if (!email) {
+		EMAIL_RE.lastIndex = 0;
+		let match: RegExpExecArray | null;
+		while ((match = EMAIL_RE.exec(text)) !== null) {
+			const candidate = match[0];
+			const ext = candidate.toLowerCase().replace(/.*(\.[^.]+)$/, '$1');
+			if (!EMAIL_EXCLUDE_EXTS.has(ext) && !isPlaceholderEmail(candidate)) {
+				email = candidate;
+				break;
+			}
+		}
+	}
+	if (!email) {
+		// De-obfuscated fallback: "name [at] domain [dot] com" style anti-scraper text
+		EMAIL_OBFUSCATED_RE.lastIndex = 0;
+		const match = EMAIL_OBFUSCATED_RE.exec(text);
+		if (match) {
+			const candidate = `${match[1]}@${match[2]}.${match[3]}`.toLowerCase();
+			if (!isPlaceholderEmail(candidate)) email = candidate;
+		}
+	}
+	if (!phone) {
+		PHONE_RE.lastIndex = 0;
+		const match = PHONE_RE.exec(text);
+		if (match) phone = match[0];
+	}
+
+	return { email, phone };
+}
+
 export async function scrapeWebsite(url: string, { subpages = true } = {}): Promise<Record<string, unknown>> {
 	const result: Record<string, unknown> = {
 		email: null,
@@ -234,7 +406,7 @@ export async function scrapeWebsite(url: string, { subpages = true } = {}): Prom
 		social_links: {} as Record<string, string>
 	};
 	try {
-		const { response: resp } = await fetchSsrfSafe(url, {
+		const { response: resp, finalUrl } = await fetchSsrfSafe(url, {
 			headers: { 'User-Agent': BOT_UA },
 			signal: withTimeout(7_000)
 		});
@@ -243,36 +415,13 @@ export async function scrapeWebsite(url: string, { subpages = true } = {}): Prom
 		const html = await resp.text();
 		const $ = cheerioLoad(html);
 
-		// Email: mailto: links first, then regex scan
-		let foundEmail: string | null = null;
-		$('a[href]').each((_, el) => {
-			if (foundEmail) return;
-			const href = $(el).attr('href') ?? '';
-			if (href.startsWith('mailto:')) {
-				const candidate = href.slice(7).split('?')[0].trim();
-				if (EMAIL_RE.test(candidate)) {
-					foundEmail = candidate;
-					EMAIL_RE.lastIndex = 0;
-				}
-			}
-		});
-
-		if (!foundEmail) {
-			const text = $.text();
-			EMAIL_RE.lastIndex = 0;
-			let match: RegExpExecArray | null;
-			while ((match = EMAIL_RE.exec(text)) !== null) {
-				const candidate = match[0];
-				if (!EMAIL_EXCLUDE_EXTS.has(candidate.toLowerCase().replace(/.*(\.[^.]+)$/, '$1'))) {
-					foundEmail = candidate;
-					break;
-				}
-			}
-		}
+		let foundEmail = extractContactInfo($).email;
 
 		// Email fallback: check /contact and /about sub-pages (deep mode only)
 		if (!foundEmail && subpages) {
-			const baseUrl = new URL(url).origin;
+			// Use the post-redirect origin (see findContact for why: matching
+			// against the stale pre-redirect url silently drops every subpage).
+			const baseUrl = new URL(finalUrl).origin;
 			const subPageHrefs: string[] = [];
 			$('a[href]').each((_, el) => {
 				const href = $(el).attr('href') ?? '';
@@ -299,33 +448,7 @@ export async function scrapeWebsite(url: string, { subpages = true } = {}): Prom
 					if (!subResp.ok) return null;
 					const subHtml = await subResp.text();
 					const $sub = cheerioLoad(subHtml);
-
-					let subEmail: string | null = null;
-					$sub('a[href]').each((_, el) => {
-						if (subEmail) return;
-						const href = $sub(el).attr('href') ?? '';
-						if (href.startsWith('mailto:')) {
-							const candidate = href.slice(7).split('?')[0].trim();
-							if (EMAIL_RE.test(candidate)) {
-								subEmail = candidate;
-								EMAIL_RE.lastIndex = 0;
-							}
-						}
-					});
-
-					if (!subEmail) {
-						const subText = $sub.text();
-						EMAIL_RE.lastIndex = 0;
-						let subMatch: RegExpExecArray | null;
-						while ((subMatch = EMAIL_RE.exec(subText)) !== null) {
-							const candidate = subMatch[0];
-							if (!EMAIL_EXCLUDE_EXTS.has(candidate.toLowerCase().replace(/.*(\.[^.]+)$/, '$1'))) {
-								subEmail = candidate;
-								break;
-							}
-						}
-					}
-					return subEmail;
+					return extractContactInfo($sub).email;
 				})
 			);
 			for (const r of subResults) {
@@ -375,8 +498,6 @@ export async function scrapeWebsite(url: string, { subpages = true } = {}): Prom
 	return result;
 }
 
-const PHONE_RE = /\(?\d{3}\)?[\s\-\.]\d{3}[\s\-\.]\d{4}/g;
-
 async function searchSocialProfiles(
 	businessName: string,
 	address: string,
@@ -421,7 +542,7 @@ async function extractContactFromSocialBio(
 	if (platform === 'linkedin') return {};
 
 	try {
-		const resp = await fetch(url, {
+		const { response: resp } = await fetchSsrfSafe(url, {
 			headers: { 'User-Agent': BOT_UA },
 			signal: withTimeout(7_000)
 		});
@@ -429,6 +550,7 @@ async function extractContactFromSocialBio(
 
 		const html = await resp.text();
 		const $ = cheerioLoad(html);
+		$('script:not([type="application/ld+json"]), style').remove();
 
 		// Collect candidate text sources: og:description bio, mailto/tel links, page text
 		const sources: string[] = [];
@@ -454,7 +576,7 @@ async function extractContactFromSocialBio(
 				const m = EMAIL_RE.exec(src);
 				if (m) {
 					const candidate = m[0];
-					if (!EMAIL_EXCLUDE_EXTS.has(candidate.toLowerCase().replace(/.*(\.[^.]+)$/, '$1'))) {
+					if (!EMAIL_EXCLUDE_EXTS.has(candidate.toLowerCase().replace(/.*(\.[^.]+)$/, '$1')) && !isPlaceholderEmail(candidate)) {
 						email = candidate;
 					}
 				}
@@ -471,6 +593,240 @@ async function extractContactFromSocialBio(
 	} catch {
 		return {};
 	}
+}
+
+const CONTACT_PAGE_KEYWORDS = [
+	'contact', 'about', 'home', 'team', 'staff', 'location', 'connect', 'reach', 'get-in-touch',
+	'support', 'help', 'careers', 'impressum', 'legal', 'privacy', 'imprint', 'faq',
+	'directions', 'office', 'branch'
+];
+
+// Overall soft deadline for findContact, well under Vercel's maxDuration: 60 on the
+// find-contact route. Individual fetches get a realistic timeout (matching scrapeWebsite's
+// patience); the deadline instead gates which *stages* get to run, so a slow site trades
+// away later stages rather than a too-short per-fetch timeout crippling every stage equally.
+// Real-world testing showed successful lookups almost always resolve in under 10s regardless
+// of this ceiling — it's only the "nothing findable anywhere" leads that ever run this long,
+// so a lower budget mostly just speeds up failures rather than costing real hits. Lowered
+// from 50s to trim worst-case per-lead latency, which matters a lot for the bulk endpoint
+// sweeping the whole missing-email backlog.
+const FIND_CONTACT_BUDGET_MS = 30_000;
+const FIND_CONTACT_MIN_STAGE_MS = 6_000;
+
+const SEARCH_FALLBACK_MIN_STAGE_MS = 8_000;
+
+export async function findContact(
+	lead: Record<string, unknown>,
+	opts: { forceEmail?: boolean } = {}
+): Promise<{
+	email: string | null;
+	phone: string | null;
+	emailUnverified: boolean;
+	googleBlocked: boolean;
+	siteBlocked: boolean;
+}> {
+	const deadline = Date.now() + FIND_CONTACT_BUDGET_MS;
+	const timeLeft = () => deadline - Date.now();
+
+	const needEmail = opts.forceEmail || !lead.email;
+	const needPhone = !lead.phone;
+	let email: string | null = null;
+	let phone: string | null = null;
+	let siteBlocked = false;
+	const satisfied = () => (!needEmail || email) && (!needPhone || phone);
+
+	const websiteUrl = lead.website_url as string | null;
+	if (websiteUrl && !satisfied() && timeLeft() > FIND_CONTACT_MIN_STAGE_MS) {
+		try {
+			const { response: resp, finalUrl: homeFinalUrl } = await fetchSsrfSafe(websiteUrl, { headers: { 'User-Agent': BOT_UA }, signal: withTimeout(7_000) });
+			if (resp.ok) {
+				const homeHtml = await resp.text();
+				if (isThirdPartyBotBlocked(homeHtml)) siteBlocked = true;
+				let $ = cheerioLoad(homeHtml);
+				let homeContact = extractContactInfo($);
+
+				// Some site builders (e.g. Duda) do the inverse of typical bot handling:
+				// they serve a client-rendered app shell (no contact info in raw HTML) to
+				// UAs that look like a real browser, but a fully pre-rendered static page
+				// to UAs they don't recognize — so our own "look like a browser" BOT_UA
+				// backfires specifically on these. If the primary fetch found no email,
+				// retry once with no User-Agent header at all and use that response
+				// instead if it actually has more to offer.
+				if (needEmail && !homeContact.email) {
+					try {
+						const { response: fallbackResp } = await fetchSsrfSafe(websiteUrl, { signal: withTimeout(7_000) });
+						if (fallbackResp.ok) {
+							const $fallback = cheerioLoad(await fallbackResp.text());
+							const fallbackContact = extractContactInfo($fallback);
+							if (fallbackContact.email) {
+								$ = $fallback;
+								homeContact = fallbackContact;
+							}
+						}
+					} catch {
+						// ignore — keep the primary response
+					}
+				}
+
+				if (needEmail && !email && homeContact.email) email = homeContact.email;
+				if (needPhone && !phone && homeContact.phone) phone = homeContact.phone;
+
+				if (!satisfied() && timeLeft() > FIND_CONTACT_MIN_STAGE_MS) {
+					// Same-origin check must use the *post-redirect* origin — sites
+					// commonly redirect http->https and/or www->apex, and the stored
+					// website_url is whatever was captured at scrape time. Matching
+					// against the stale pre-redirect origin makes every link on the
+					// (already-redirected) page fail the same-origin check, silently
+					// skipping the entire subpage crawl.
+					const baseUrl = new URL(homeFinalUrl).origin;
+					const allLinkUrls: string[] = [];
+					const subPageUrls: string[] = [];
+					// Rank by keyword specificity (index into CONTACT_PAGE_KEYWORDS), not DOM
+					// order — a broad keyword like "location" matches every page of a
+					// franchise's location directory, and DOM order alone let dozens of
+					// those crowd the real /contact/ page out of the slice(0, 15) below.
+					const subPagePriority = new Map<string, number>();
+
+					// Match on the link's URL *or* its visible label — nav items are
+					// sometimes mislabeled (e.g. an "About" menu entry repointed at a
+					// page whose slug is actually "home" after a site reorg).
+					$('a[href]').each((_, el) => {
+						const href = $(el).attr('href') ?? '';
+						let full: string;
+						try {
+							full = new URL(href, baseUrl).toString();
+						} catch {
+							return;
+						}
+						if (!full.startsWith(baseUrl)) return;
+						if (!allLinkUrls.includes(full)) allLinkUrls.push(full);
+
+						const lower = href.toLowerCase();
+						const label = $(el).text().trim().toLowerCase();
+						const matchIdx = CONTACT_PAGE_KEYWORDS.findIndex((kw) => lower.includes(kw) || label.includes(kw));
+						if (matchIdx !== -1 && !subPageUrls.includes(full)) {
+							subPageUrls.push(full);
+							subPagePriority.set(full, matchIdx);
+						}
+					});
+					subPageUrls.sort((a, b) => (subPagePriority.get(a) ?? 0) - (subPagePriority.get(b) ?? 0));
+
+					const crawlBatched = async (urlsToCrawl: string[]) => {
+						for (
+							let i = 0;
+							i < urlsToCrawl.length && !satisfied() && timeLeft() > FIND_CONTACT_MIN_STAGE_MS;
+							i += 12
+						) {
+							const batch = urlsToCrawl.slice(i, i + 12);
+							const batchResults = await Promise.allSettled(
+								batch.map(async (subUrl) => {
+									const { response: subResp } = await fetchSsrfSafe(subUrl, { headers: { 'User-Agent': BOT_UA }, signal: withTimeout(7_000) });
+									if (!subResp.ok) return null;
+									return extractContactInfo(cheerioLoad(await subResp.text()));
+								})
+							);
+							for (const r of batchResults) {
+								if (r.status !== 'fulfilled' || !r.value) continue;
+								if (needEmail && !email && r.value.email) email = r.value.email;
+								if (needPhone && !phone && r.value.phone) phone = r.value.phone;
+							}
+						}
+					};
+
+					const targeted = subPageUrls.slice(0, 15);
+					await crawlBatched(targeted);
+
+					// Catch-all: if the targeted keyword/sitemap crawl still came up short,
+					// fall back to every other same-origin link found on the homepage —
+					// guarantees full one-hop coverage regardless of how pages are labeled.
+					if (!satisfied() && timeLeft() > FIND_CONTACT_MIN_STAGE_MS) {
+						const tried = new Set([websiteUrl, ...targeted]);
+						const remaining = allLinkUrls.filter((u) => !tried.has(u)).slice(0, 20);
+						await crawlBatched(remaining);
+					}
+				}
+			}
+		} catch {
+			// ignore
+		}
+	}
+
+	const biz = (lead.business_name as string) ?? '';
+	const addr = (lead.address as string) ?? '';
+
+	if (!satisfied() && timeLeft() > FIND_CONTACT_MIN_STAGE_MS) {
+		const socialFields = ['instagram_url', 'facebook_url', 'twitter_url', 'tiktok_url', 'youtube_url', 'linkedin_url'];
+		const socialEntries = socialFields
+			.map((f) => ({ field: f, url: lead[f] as string | null }))
+			.filter((e): e is { field: string; url: string } => typeof e.url === 'string');
+
+		const socialResults = await Promise.allSettled(
+			socialEntries.map(async (e) => {
+				const platform = getSocialPlatform(e.url);
+				if (!platform) return null;
+				return extractContactFromSocialBio(platform, e.url);
+			})
+		);
+		for (const r of socialResults) {
+			if (r.status !== 'fulfilled' || !r.value) continue;
+			if (needEmail && !email && r.value.email) email = r.value.email;
+			if (needPhone && !phone && r.value.phone) phone = r.value.phone;
+		}
+	}
+
+	if (!satisfied() && biz && timeLeft() > FIND_CONTACT_MIN_STAGE_MS) {
+		const newSocials = await searchSocialProfiles(biz, addr, lead);
+		await Promise.allSettled(
+			Object.entries(newSocials).map(async ([platform, url]) => {
+				const contact = await extractContactFromSocialBio(platform, url);
+				if (needEmail && !email && contact.email) email = contact.email;
+				if (needPhone && !phone && contact.phone) phone = contact.phone;
+			})
+		);
+	}
+
+	// Last resort: search Google for the business's own published contact details (results
+	// snippet text first, then a handful of directory/citation pages). Less certain than a
+	// direct page fetch — flag anything it supplies.
+	let emailUnverified = false;
+	let googleBlocked = false;
+	if (!satisfied() && biz && timeLeft() > SEARCH_FALLBACK_MIN_STAGE_MS) {
+		const found = await searchContactMentions(biz, addr);
+		googleBlocked = found.blocked;
+		if (needEmail && !email && found.email) {
+			email = found.email;
+			emailUnverified = true;
+		}
+		if (needPhone && !phone && found.phone) phone = found.phone;
+	}
+
+	return { email, phone, emailUnverified, googleBlocked, siteBlocked };
+}
+
+// Google returns HTTP 200 even for its CAPTCHA/"unusual traffic" interstitial, so a plain
+// !resp.ok check can't tell "genuinely no results" apart from "we got rate-limited" — which
+// matters a lot once something is calling the Google-scrape stages across many leads in a row
+// (the bulk find-contact job). Redirects to /sorry/ are the clearest signal; the "unusual
+// traffic" wording and a normal results page's near-total absence of the usual result markup
+// are backups for the cases Google serves the interstitial without a redirect.
+function isGoogleBlocked(finalUrl: string, html: string): boolean {
+	if (finalUrl.includes('/sorry/')) return true;
+	if (/unusual traffic from your computer network/i.test(html)) return true;
+	if (!html.includes('id="search"') && !html.includes('id="rso"') && html.length < 5000) return true;
+	return false;
+}
+
+// Some hosting providers front their customers' sites with a bot-protection layer that
+// returns a real HTTP 200/202 but with a tiny body containing only a meta-refresh to a
+// challenge page (e.g. a shared "sgcaptcha" system seen across multiple unrelated small
+// business sites during real-world testing — confirmed the same ~180-byte stub, same
+// meta-refresh-to-/.well-known/ path, on three different domains). A page this size can
+// never legitimately contain a real business's contact info, so treat it as "we got
+// blocked" rather than "genuinely nothing published" — the two have very different meaning
+// for how confidently the caller should treat an empty result.
+function isThirdPartyBotBlocked(html: string): boolean {
+	if (html.length > 1000) return false;
+	return /<meta\s+http-equiv=["']refresh["']/i.test(html) && /captcha|challenge|\.well-known/i.test(html);
 }
 
 async function discoverWebsiteGoogle(
@@ -493,6 +849,7 @@ async function discoverWebsiteGoogle(
 		if (!resp.ok) return { websiteUrl: null, discoveredSocial };
 
 		const html = await resp.text();
+		if (isGoogleBlocked(resp.url, html)) return { websiteUrl: null, discoveredSocial };
 		const $ = cheerioLoad(html);
 
 		// Google encodes result URLs in various anchor formats; scan all hrefs for /url?q= pattern
@@ -534,6 +891,100 @@ async function discoverWebsiteGoogle(
 		// ignore
 	}
 	return { websiteUrl: null, discoveredSocial };
+}
+
+// Last resort for findContact: no LLM involved — searches Google the same way
+// discoverWebsiteGoogle does, first scanning the results page's own text for an email/phone
+// (search engines often echo a business's on-page text straight into a result snippet, so
+// this can succeed without visiting anything), then visiting a handful of non-social,
+// non-data-broker results and running the normal extractContactInfo on each. Deliberately
+// does NOT filter through DIRECTORY_DOMAINS — genuine directories (Yellow Pages, BBB) are
+// exactly the kind of "other source" this is meant to check, unlike DATA_BROKER_DOMAINS.
+async function searchContactMentions(
+	businessName: string,
+	address: string
+): Promise<{ email: string | null; phone: string | null; blocked: boolean }> {
+	const city = address.includes(',') ? address.split(',')[1].trim() : address;
+	const query = `"${businessName}" "${city}" email OR contact`;
+	const found: { email: string | null; phone: string | null; blocked: boolean } = {
+		email: null,
+		phone: null,
+		blocked: false
+	};
+
+	try {
+		const url = `https://www.google.com/search?q=${encodeURIComponent(query)}&num=10`;
+		const resp = await fetch(url, {
+			headers: {
+				'User-Agent': BOT_UA,
+				'Accept-Language': 'en-US,en;q=0.9'
+			},
+			signal: withTimeout(8_000)
+		});
+		if (!resp.ok) return found;
+
+		const html = await resp.text();
+		if (isGoogleBlocked(resp.url, html)) {
+			found.blocked = true;
+			return found;
+		}
+		const $ = cheerioLoad(html);
+
+		// Scan the results page's own visible text first — a snippet sometimes contains
+		// the answer directly, with no extra fetch needed.
+		const pageContact = extractContactInfo($);
+		found.email = pageContact.email;
+		found.phone = pageContact.phone;
+		if (found.email && found.phone) return found;
+
+		const candidateUrls: string[] = [];
+		for (const el of $('a[href]').toArray()) {
+			const raw = $(el).attr('href') ?? '';
+			let href = raw;
+
+			if (raw.startsWith('/url?')) {
+				try {
+					href = new URL('https://www.google.com' + raw).searchParams.get('q') ?? '';
+				} catch {
+					continue;
+				}
+			}
+			if (!href.startsWith('http')) continue;
+			if (isSocialMediaUrl(href)) continue;
+
+			let domain: string;
+			try {
+				domain = new URL(href).hostname.toLowerCase().replace(/^www\./, '');
+			} catch {
+				continue;
+			}
+			if (domain === 'google.com' || domain.endsWith('.google.com')) continue;
+			if ([...DATA_BROKER_DOMAINS].some((d) => domain === d || domain.endsWith('.' + d))) continue;
+
+			if (!candidateUrls.includes(href)) candidateUrls.push(href);
+			if (candidateUrls.length >= 4) break;
+		}
+
+		const results = await Promise.allSettled(
+			candidateUrls.map(async (candidateUrl) => {
+				const { response: pageResp } = await fetchSsrfSafe(candidateUrl, {
+					headers: { 'User-Agent': BOT_UA },
+					signal: withTimeout(7_000)
+				});
+				if (!pageResp.ok) return null;
+				return extractContactInfo(cheerioLoad(await pageResp.text()));
+			})
+		);
+		for (const r of results) {
+			if (r.status !== 'fulfilled' || !r.value) continue;
+			if (!found.email && r.value.email) found.email = r.value.email;
+			if (!found.phone && r.value.phone) found.phone = r.value.phone;
+			if (found.email && found.phone) break;
+		}
+	} catch {
+		// ignore
+	}
+	return found;
 }
 
 async function fetchGbpWebsite(placeId: string): Promise<string | null> {
@@ -675,7 +1126,10 @@ export async function runEnrichment(lead: Record<string, unknown>, { deep = fals
 		else Object.assign(enrichment, Object.fromEntries(
 			Object.entries(pagespeed as Record<string, unknown>).filter(([, v]) => v !== null)
 		));
-		if (websiteData.email) enrichment.email = websiteData.email;
+		if (websiteData.email) {
+			enrichment.email = websiteData.email;
+			enrichment.email_unverified = false;
+		}
 		if (websiteData.site_age_estimate) enrichment.site_age_estimate = websiteData.site_age_estimate;
 
 		const scrapedSocial = (websiteData.social_links ?? {}) as Record<string, string>;
@@ -717,7 +1171,10 @@ export async function runEnrichment(lead: Record<string, unknown>, { deep = fals
 				if (!platform) continue;
 
 				const contact = await extractContactFromSocialBio(platform, profileUrl);
-				if (needEmail && contact.email && !enrichment.email) enrichment.email = contact.email;
+				if (needEmail && contact.email && !enrichment.email) {
+					enrichment.email = contact.email;
+					enrichment.email_unverified = false;
+				}
 				if (needPhone && contact.phone && !(enrichment as Record<string, unknown>).phone) {
 					(enrichment as Record<string, unknown>).phone = contact.phone;
 				}

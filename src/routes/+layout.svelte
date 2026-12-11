@@ -41,13 +41,14 @@
 	/>
 </svelte:head>
 
-{#if $page.url.pathname !== '/login'}
+{#if $page.url.pathname !== '/login' && $page.url.pathname !== '/unsubscribe'}
 	<nav>
 		<a href="/" class="brand">
 			<img src={favicon} alt="LN" class="brand-mark" />
 			<span class="brand-text">LeadGen.</span>
 		</a>
 		<div class="nav-links">
+			<a href="/today" aria-current={$page.url.pathname === '/today' ? 'page' : undefined}>Today</a>
 			<a href="/" aria-current={$page.url.pathname === '/' ? 'page' : undefined}>Leads</a>
 			<a href="/scraper" aria-current={$page.url.pathname === '/scraper' ? 'page' : undefined}>Scraper</a>
 			<a href="/clients" aria-current={$page.url.pathname === '/clients' ? 'page' : undefined}>Clients</a>
@@ -72,6 +73,7 @@
 
 	{#if menuOpen}
 		<div class="mobile-menu" role="navigation" aria-label="Mobile navigation">
+			<a href="/today" onclick={closeMenu} aria-current={$page.url.pathname === '/today' ? 'page' : undefined}>Today</a>
 			<a href="/" onclick={closeMenu} aria-current={$page.url.pathname === '/' ? 'page' : undefined}>Leads</a>
 			<a href="/scraper" onclick={closeMenu} aria-current={$page.url.pathname === '/scraper' ? 'page' : undefined}>Scraper</a>
 			<a href="/clients" onclick={closeMenu} aria-current={$page.url.pathname === '/clients' ? 'page' : undefined}>Clients</a>
