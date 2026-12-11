@@ -28,6 +28,11 @@ export interface Lead {
 	tiktok_url: string | null;
 	youtube_url: string | null;
 	email: string | null;
+	email_unverified: boolean;
+	possible_bad_fit: boolean;
+	bad_fit_reason: string | null;
+	contact_flagged: boolean;
+	contact_flag_reason: string | null;
 	website_inferred: boolean | null;
 	website_source: string | null;
 	website_screenshot: string | null;
@@ -70,12 +75,13 @@ export interface Client {
 }
 
 export async function fetchLeads(
-	params: { status?: string; priority?: string } = {},
+	params: { status?: string; priority?: string; includeHidden?: boolean } = {},
 	fetchFn: typeof fetch = fetch
 ): Promise<Lead[]> {
 	const url = new URL(`${BASE}/leads`, 'http://localhost');
 	if (params.status) url.searchParams.set('status', params.status);
 	if (params.priority) url.searchParams.set('priority', params.priority);
+	if (params.includeHidden) url.searchParams.set('include_hidden', 'true');
 	const res = await fetchFn(url.pathname + url.search);
 	if (!res.ok) throw new Error(`Failed to fetch leads: ${res.statusText}`);
 	return res.json();
@@ -107,6 +113,16 @@ export async function batchHideLeads(ids: string[]): Promise<{ hidden: number }>
 	return res.json();
 }
 
+export async function batchUnhideLeads(ids: string[]): Promise<{ hidden: number }> {
+	const res = await fetch(`${BASE}/leads`, {
+		method: 'PATCH',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ ids, hidden: false })
+	});
+	if (!res.ok) throw new Error(`Failed to batch unhide leads: ${res.statusText}`);
+	return res.json();
+}
+
 export async function updateLead(
 	id: string,
 	data: {
@@ -118,6 +134,13 @@ export async function updateLead(
 		phone?: string;
 		email?: string;
 		website_url?: string;
+		owner_name?: string;
+		facebook_url?: string;
+		instagram_url?: string;
+		twitter_url?: string;
+		linkedin_url?: string;
+		tiktok_url?: string;
+		youtube_url?: string;
 	}
 ): Promise<Lead> {
 	const res = await fetch(`${BASE}/leads/${id}`, {
@@ -173,6 +196,52 @@ export async function enrichLead(id: string, { deep = false } = {}): Promise<Lea
 		headers: { 'Content-Type': 'application/json' }
 	});
 	if (!res.ok) throw new Error(`Enrich failed: ${res.statusText}`);
+	return res.json();
+}
+
+export async function findContact(id: string): Promise<Lead> {
+	const res = await fetch(`${BASE}/leads/${id}/find-contact`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' }
+	});
+	if (!res.ok) throw new Error(`Find contact failed: ${res.statusText}`);
+	return res.json();
+}
+
+/**
+ * Forces findContact to look for an email even when the lead already has one —
+ * for when you suspect the current email is wrong. Never overwrites: if a
+ * different email turns up, it comes back as `candidateEmail` for you to review
+ * and apply yourself (e.g. via updateLead), rather than being saved automatically.
+ */
+export async function findContactForce(
+	id: string
+): Promise<{ lead: Lead; candidateEmail: string | null; candidateUnverified: boolean }> {
+	const res = await fetch(`${BASE}/leads/${id}/find-contact?force=true`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' }
+	});
+	if (!res.ok) throw new Error(`Find contact failed: ${res.statusText}`);
+	const data = await res.json();
+	if ('candidateEmail' in data) return data;
+	return { lead: data, candidateEmail: null, candidateUnverified: false };
+}
+
+export async function findContactBulk(): Promise<{ updated: number; blocked: number; siteBlocked: number; total: number }> {
+	const res = await fetch(`${BASE}/leads/find-contact-bulk`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' }
+	});
+	if (!res.ok) throw new Error(`Bulk find contact failed: ${res.statusText}`);
+	return res.json();
+}
+
+export async function detectBadFitLeads(): Promise<{ flagged: number; checked: number }> {
+	const res = await fetch(`${BASE}/leads/detect-bad-fit`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' }
+	});
+	if (!res.ok) throw new Error(`Bad-fit detection failed: ${res.statusText}`);
 	return res.json();
 }
 

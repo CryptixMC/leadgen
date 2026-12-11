@@ -1,5 +1,10 @@
 import { json, error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
+import type { Config } from '@sveltejs/adapter-vercel';
+
+export const config: Config = {
+	maxDuration: 60
+};
 import { requireAuth } from '$lib/server/auth';
 import { rescoreLeads, LeadOpError } from '$lib/server/leadOperations';
 

@@ -3,7 +3,7 @@
 	import { page } from '$app/stores';
 	import type { PageData } from './$types';
 	import type { Lead } from '$lib/api';
-	import { batchDeleteLeads, batchHideLeads, createLead, enrichLead, geocodeMissing } from '$lib/api';
+	import { batchDeleteLeads, batchHideLeads, batchUnhideLeads, createLead, detectBadFitLeads, enrichLead, findContactBulk, geocodeMissing } from '$lib/api';
 	import LeadsTable from '$lib/components/LeadsTable.svelte';
 	import LeadsKanban from '$lib/components/LeadsKanban.svelte';
 	import LeadsMap from '$lib/components/LeadsMap.svelte';
@@ -30,6 +30,7 @@
 	let statusFilter = $state('');
 	let priorityFilter = $state('');
 	let categoryFilter = $state('');
+	let visibilityFilter = $state<'active' | 'hidden' | 'all'>('active');
 	let searchQuery = $state('');
 
 	type SortColumn =
@@ -51,6 +52,9 @@
 	let enrichProgress = $state({ done: 0, total: 0 });
 	let enrichCurrentName = $state('');
 	let scanningId = $state<string | null>(null);
+	let findingAll = $state(false);
+	let findAllProgress = $state({ updated: 0, checked: 0 });
+	let findAllMsg = $state('');
 
 	let showCreateModal = $state(false);
 	let createLoading = $state(false);
@@ -180,6 +184,9 @@
 
 	const filtered = $derived(
 		leads
+			.filter((l) =>
+				visibilityFilter === 'all' ? true : visibilityFilter === 'hidden' ? l.hidden : !l.hidden
+			)
 			.filter((l) => (statusFilter ? l.status === statusFilter : true))
 			.filter((l) => (priorityFilter ? l.priority === priorityFilter : true))
 			.filter((l) => (categoryFilter ? l.category === categoryFilter : true))
@@ -187,8 +194,14 @@
 			.sort((a, b) => compareLeads(a, b, sortColumn, sortDir))
 	);
 
+	const visibleLeads = $derived(
+		leads.filter((l) =>
+			visibilityFilter === 'all' ? true : visibilityFilter === 'hidden' ? l.hidden : !l.hidden
+		)
+	);
+
 	const kanbanFiltered = $derived(
-		leads
+		visibleLeads
 			.filter((l) => (priorityFilter ? l.priority === priorityFilter : true))
 			.filter((l) => (categoryFilter ? l.category === categoryFilter : true))
 			.filter((l) => matchesSearch(l, searchQuery))
@@ -231,6 +244,30 @@
 		selected = next;
 	}
 
+	function selectBadFit() {
+		const next = new Set(selected);
+		filtered.filter((l) => l.possible_bad_fit).forEach((l) => next.add(l.id));
+		selected = next;
+	}
+
+	let detectingBadFit = $state(false);
+	let badFitMsg = $state('');
+
+	async function runDetectBadFit() {
+		detectingBadFit = true;
+		badFitMsg = '';
+		try {
+			const result = await detectBadFitLeads();
+			badFitMsg = `Flagged ${result.flagged} of ${result.checked} leads as possible bad fits.`;
+			await invalidateAll();
+		} catch (err) {
+			badFitMsg = err instanceof Error ? err.message : 'Bad-fit detection failed.';
+		} finally {
+			detectingBadFit = false;
+			setTimeout(() => (badFitMsg = ''), 6000);
+		}
+	}
+
 	async function enrichSelected(deep: boolean) {
 		if (selected.size === 0) return;
 		enriching = true;
@@ -257,6 +294,42 @@
 		}
 	}
 
+	async function runFindContactAll() {
+		if (findingAll) return;
+		if (!confirm('Run Find Contact against every lead currently missing an email? This can take a while and pauses automatically if Google starts blocking requests.')) return;
+		findingAll = true;
+		findAllProgress = { updated: 0, checked: 0 };
+		let siteBlockedTotal = 0;
+		findAllMsg = 'Running…';
+		try {
+			for (;;) {
+				const result = await findContactBulk();
+				findAllProgress = {
+					updated: findAllProgress.updated + result.updated,
+					checked: findAllProgress.checked + result.total
+				};
+				siteBlockedTotal += result.siteBlocked;
+				if (result.total === 0) {
+					findAllMsg = `Done — found contact for ${findAllProgress.updated} of ${findAllProgress.checked} leads checked.`;
+					if (siteBlockedTotal > 0) {
+						findAllMsg += ` ${siteBlockedTotal} site(s) appeared to block automated access — worth checking those manually.`;
+					}
+					break;
+				}
+				if (result.blocked > 0) {
+					findAllMsg = `Paused — Google appears to be rate-limiting search requests. Found ${findAllProgress.updated} of ${findAllProgress.checked} so far; try again later.`;
+					break;
+				}
+			}
+			await invalidateAll();
+		} catch (err) {
+			findAllMsg = err instanceof Error ? err.message : 'Find Contact (All) failed.';
+		} finally {
+			findingAll = false;
+			setTimeout(() => (findAllMsg = ''), 8000);
+		}
+	}
+
 	async function scanSingleLead(id: string, deep: boolean, e: Event) {
 		e.stopPropagation();
 		scanningId = id;
@@ -280,6 +353,20 @@
 			await invalidateAll();
 		} catch (err) {
 			alert(err instanceof Error ? err.message : 'Hide failed');
+		} finally {
+			hiding = false;
+		}
+	}
+
+	async function unhideSelected() {
+		if (selected.size === 0) return;
+		hiding = true;
+		try {
+			await batchUnhideLeads([...selected]);
+			selected = new Set();
+			await invalidateAll();
+		} catch (err) {
+			alert(err instanceof Error ? err.message : 'Unhide failed');
 		} finally {
 			hiding = false;
 		}
@@ -370,6 +457,14 @@
 						{/each}
 					</select>
 				</label>
+				<label>
+					<span>Visibility</span>
+					<select bind:value={visibilityFilter}>
+						<option value="active">Active</option>
+						<option value="hidden">Hidden only</option>
+						<option value="all">All</option>
+					</select>
+				</label>
 			</div>
 			<div class="right-controls">
 				{#if selected.size > 0}
@@ -386,6 +481,11 @@
 					<button class="hide-btn" onclick={hideSelected} disabled={hiding || deleting || enriching}>
 						{hiding ? 'Hiding…' : `Hide ${selected.size} selected`}
 					</button>
+					{#if visibilityFilter !== 'active'}
+						<button class="hide-btn" onclick={unhideSelected} disabled={hiding || deleting || enriching}>
+							{hiding ? 'Unhiding…' : `Unhide ${selected.size} selected`}
+						</button>
+					{/if}
 					<button class="delete-btn" onclick={deleteSelected} disabled={deleting || enriching || hiding}>
 						{deleting ? 'Deleting…' : `Delete ${selected.size} selected`}
 					</button>
@@ -396,9 +496,30 @@
 				<button class="select-unenriched-btn" onclick={selectNonEnriched}>
 					Select unenriched
 				</button>
+				<button class="select-unenriched-btn" onclick={selectBadFit} title="Select leads flagged as possible large corp/multi-location businesses">
+					Select likely bad-fit
+				</button>
+				<button class="select-unenriched-btn" onclick={runDetectBadFit} disabled={detectingBadFit} title="Re-scan all leads for shared emails/domains/business names that suggest a franchise or multi-location chain">
+					{detectingBadFit ? 'Detecting…' : 'Detect Bad-Fit'}
+				</button>
+				<button class="select-unenriched-btn" onclick={runFindContactAll} disabled={findingAll} title="Runs Find Contact against every lead currently missing an email, in small paced batches">
+					{findingAll ? `Finding Contacts… (${findAllProgress.updated}/${findAllProgress.checked})` : 'Find Contact — All Missing'}
+				</button>
 				<button class="new-lead-btn" onclick={openCreateModal}>+ New Lead</button>
 			</div>
 		</div>
+
+		{#if findAllMsg}
+			<div class="enrich-progress">
+				<div class="progress-lead-name">{findAllMsg}</div>
+			</div>
+		{/if}
+
+		{#if badFitMsg}
+			<div class="enrich-progress">
+				<div class="progress-lead-name">{badFitMsg}</div>
+			</div>
+		{/if}
 
 		{#if enriching && enrichProgress.total > 0}
 			{@const pct = Math.round((enrichProgress.done / enrichProgress.total) * 100)}
@@ -416,7 +537,7 @@
 	{#if view === 'map'}
 		<div class="map-fill">
 			<LeadsMap
-				{leads}
+				leads={visibleLeads}
 				{statusFilter}
 				{priorityFilter}
 				{categoryFilter}

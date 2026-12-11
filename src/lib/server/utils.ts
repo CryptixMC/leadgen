@@ -94,6 +94,33 @@ export function normalizeWebsiteUrl(raw: string | null | undefined): string | nu
 	return parsed.href;
 }
 
+/**
+ * Validates a manually-entered social media URL for a specific platform field
+ * (e.g. rejects an Instagram link pasted into the Facebook field).
+ */
+export function normalizeSocialUrl(raw: string | null | undefined, platform: string): string | null {
+	const trimmed = (raw ?? '').trim();
+	if (!trimmed) return null;
+
+	const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+	let parsed: URL;
+	try {
+		parsed = new URL(withScheme);
+	} catch {
+		throw new Error(`${platform} URL is not valid`);
+	}
+
+	if (getSocialPlatform(parsed.href) !== platform) {
+		throw new Error(`That doesn't look like a ${platform} URL`);
+	}
+
+	if (isDisallowedHostLiteral(parsed.hostname)) {
+		throw new Error(`${platform} URL cannot point to a local or internal address`);
+	}
+
+	return parsed.href;
+}
+
 // --- SSRF protection -------------------------------------------------------
 // Used to stop server-side fetches (enrichment scraping, redirect resolution)
 // from being pointed at internal/private network targets via a lead's website URL.
@@ -166,7 +193,13 @@ export async function assertPublicHttpUrl(rawUrl: string): Promise<void> {
 
 	let addresses: { address: string }[];
 	try {
-		addresses = await lookup(hostname, { all: true });
+		// Bounded defensively — an unresponsive/misconfigured authoritative DNS server
+		// otherwise hangs this indefinitely, with no per-fetch AbortSignal to save it
+		// since this check runs before the fetch itself.
+		addresses = await Promise.race([
+			lookup(hostname, { all: true }),
+			new Promise<never>((_, reject) => setTimeout(() => reject(new Error('DNS lookup timed out')), 5_000))
+		]);
 	} catch {
 		throw new Error('URL host could not be resolved');
 	}
